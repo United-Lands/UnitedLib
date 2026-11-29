@@ -1,5 +1,6 @@
 package org.unitedlands.classes.database;
 
+import org.bukkit.plugin.java.JavaPlugin;
 import org.unitedlands.utils.United;
 
 import com.j256.ormlite.dao.Dao;
@@ -42,8 +43,20 @@ public abstract class BaseDbService<T extends Identifiable> {
         R get() throws SQLException;
     }
 
+    private final String logTag;
+
     public BaseDbService(Dao<T, UUID> dao) {
         this.dao = dao;
+        this.logTag = resolveLogTag(dao.getDataClass());
+    }
+
+    private static String resolveLogTag(Class<?> dataClass) {
+        try {
+            return JavaPlugin.getProvidingPlugin(dataClass).getName();
+        } catch (IllegalArgumentException | IllegalStateException ex) {
+            // Class wasn't loaded by a plugin class loader
+            return "UnitedLib";
+        }
     }
 
     private static ThreadFactory threadFactory(String name) {
@@ -96,7 +109,7 @@ public abstract class BaseDbService<T extends Identifiable> {
             if (!WRITE_EXECUTOR.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
                 var dropped = WRITE_EXECUTOR.shutdownNow();
                 United.logger().error("[DB] Timed out waiting for pending writes, " + dropped.size()
-                        + " write(s) were not saved.", "UnitedLands");
+                        + " write(s) were not saved.", "UnitedLib");
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -121,7 +134,7 @@ public abstract class BaseDbService<T extends Identifiable> {
             try {
                 return work.get();
             } catch (Exception e) {
-                United.logger().error("[DB] " + operation + " failed: " + e.getMessage(), "UnitedLands");
+                United.logger().error("[DB] " + operation + " failed: " + e.getMessage(), logTag);
                 return fallback;
             }
         };
@@ -167,7 +180,7 @@ public abstract class BaseDbService<T extends Identifiable> {
             return copy;
         } catch (Exception ex) {
             United.logger().warning("[DB] Could not snapshot " + describe(entity) + ", writing live object: "
-                    + ex.getMessage(), "UnitedLands");
+                    + ex.getMessage(), logTag);
             return entity;
         }
     }
@@ -209,8 +222,11 @@ public abstract class BaseDbService<T extends Identifiable> {
             int batches = (total + BATCH_SIZE - 1) / BATCH_SIZE;
             int created = 0;
             long start = System.currentTimeMillis();
+            // Progress logging is only useful for imports spanning several batches
+            boolean verbose = batches > 1;
 
-            United.logger().info("[DB] Starting import of " + total + " entities in " + batches + " batch(es).");
+            if (verbose)
+                United.logger().info("[DB] Starting import of " + total + " entities in " + batches + " batch(es).", logTag);
 
             for (int i = 0, batchNo = 1; i < total; i += BATCH_SIZE, batchNo++) {
                 List<T> batch = list.subList(i, Math.min(i + BATCH_SIZE, total));
@@ -221,15 +237,16 @@ public abstract class BaseDbService<T extends Identifiable> {
                 } catch (SQLException e) {
                     United.logger().error("[DB] " + operation + " failed at batch " + batchNo + "/" + batches
                             + " (" + created + "/" + total + " already committed): " + e.getMessage(),
-                            "UnitedLands");
+                            logTag);
                     throw new CompletionException(e);
                 }
 
                 int processed = Math.min(i + BATCH_SIZE, total);
-                United.logger().info(String.format("[DB] Batch %d/%d done (%d/%d, %d%%) in %d ms",
-                        batchNo, batches, processed, total,
-                        processed * 100 / total,
-                        System.currentTimeMillis() - batchStart));
+                if (verbose)
+                    United.logger().info(String.format("[DB] Batch %d/%d done (%d/%d, %d%%) in %d ms",
+                            batchNo, batches, processed, total,
+                            processed * 100 / total,
+                            System.currentTimeMillis() - batchStart), logTag);
 
                 if (onProgress != null) {
                     try {
@@ -240,8 +257,9 @@ public abstract class BaseDbService<T extends Identifiable> {
                 }
             }
 
-            United.logger().info("[DB] Import finished: " + created + "/" + total + " entities in "
-                    + (System.currentTimeMillis() - start) + " ms.");
+            if (verbose)
+                United.logger().info("[DB] Import finished: " + created + "/" + total + " entities in "
+                        + (System.currentTimeMillis() - start) + " ms.", logTag);
             return created;
         });
     }
@@ -266,8 +284,11 @@ public abstract class BaseDbService<T extends Identifiable> {
             int batches = (total + BATCH_SIZE - 1) / BATCH_SIZE;
             int updated = 0;
             long start = System.currentTimeMillis();
+            // Progress logging is only useful for updates spanning several batches
+            boolean verbose = batches > 1;
 
-            United.logger().info("[DB] Starting update of " + total + " entities in " + batches + " batch(es).");
+            if (verbose)
+                United.logger().info("[DB] Starting update of " + total + " entities in " + batches + " batch(es).", logTag);
 
             for (int i = 0, batchNo = 1; i < total; i += BATCH_SIZE, batchNo++) {
                 List<T> batch = list.subList(i, Math.min(i + BATCH_SIZE, total));
@@ -285,20 +306,21 @@ public abstract class BaseDbService<T extends Identifiable> {
 
                     if (batchUpdated < batch.size()) {
                         United.logger().warning("[DB] Batch " + batchNo + "/" + batches + ": only " + batchUpdated
-                                + " of " + batch.size() + " rows were updated (missing rows?).");
+                                + " of " + batch.size() + " rows were updated (missing rows?).", logTag);
                     }
                 } catch (SQLException e) {
                     United.logger().error("[DB] " + operation + " failed at batch " + batchNo + "/" + batches
                             + " (" + updated + "/" + total + " already committed): " + e.getMessage(),
-                            "UnitedLands");
+                            logTag);
                     throw new CompletionException(e);
                 }
 
                 int processed = Math.min(i + BATCH_SIZE, total);
-                United.logger().info(String.format("[DB] Update batch %d/%d done (%d/%d, %d%%) in %d ms",
-                        batchNo, batches, processed, total,
-                        processed * 100 / total,
-                        System.currentTimeMillis() - batchStart));
+                if (verbose)
+                    United.logger().info(String.format("[DB] Update batch %d/%d done (%d/%d, %d%%) in %d ms",
+                            batchNo, batches, processed, total,
+                            processed * 100 / total,
+                            System.currentTimeMillis() - batchStart), logTag);
 
                 if (onProgress != null) {
                     try {
@@ -309,8 +331,9 @@ public abstract class BaseDbService<T extends Identifiable> {
                 }
             }
 
-            United.logger().info("[DB] Update finished: " + updated + "/" + total + " entities in "
-                    + (System.currentTimeMillis() - start) + " ms.");
+            if (verbose)
+                United.logger().info("[DB] Update finished: " + updated + "/" + total + " entities in "
+                        + (System.currentTimeMillis() - start) + " ms.", logTag);
             return updated;
         });
     }
@@ -335,8 +358,11 @@ public abstract class BaseDbService<T extends Identifiable> {
             int batches = (total + BATCH_SIZE - 1) / BATCH_SIZE;
             int deleted = 0;
             long start = System.currentTimeMillis();
+            // Progress logging is only useful for deletions spanning several batches
+            boolean verbose = batches > 1;
 
-            United.logger().info("[DB] Starting deletion of " + total + " entities in " + batches + " batch(es).");
+            if (verbose)
+                United.logger().info("[DB] Starting deletion of " + total + " entities in " + batches + " batch(es).", logTag);
 
             for (int i = 0, batchNo = 1; i < total; i += BATCH_SIZE, batchNo++) {
                 List<T> batch = list.subList(i, Math.min(i + BATCH_SIZE, total));
@@ -347,15 +373,16 @@ public abstract class BaseDbService<T extends Identifiable> {
                 } catch (SQLException e) {
                     United.logger().error("[DB] " + operation + " failed at batch " + batchNo + "/" + batches
                             + " (" + deleted + "/" + total + " already deleted): " + e.getMessage(),
-                            "UnitedLands");
+                            logTag);
                     throw new CompletionException(e);
                 }
 
                 int processed = Math.min(i + BATCH_SIZE, total);
-                United.logger().info(String.format("[DB] Delete batch %d/%d done (%d/%d, %d%%) in %d ms",
-                        batchNo, batches, processed, total,
-                        processed * 100 / total,
-                        System.currentTimeMillis() - batchStart));
+                if (verbose)
+                    United.logger().info(String.format("[DB] Delete batch %d/%d done (%d/%d, %d%%) in %d ms",
+                            batchNo, batches, processed, total,
+                            processed * 100 / total,
+                            System.currentTimeMillis() - batchStart), logTag);
 
                 if (onProgress != null) {
                     try {
@@ -366,8 +393,9 @@ public abstract class BaseDbService<T extends Identifiable> {
                 }
             }
 
-            United.logger().info("[DB] Deletion finished: " + deleted + "/" + total + " entities in "
-                    + (System.currentTimeMillis() - start) + " ms.");
+            if (verbose)
+                United.logger().info("[DB] Deletion finished: " + deleted + "/" + total + " entities in "
+                        + (System.currentTimeMillis() - start) + " ms.", logTag);
             return deleted;
         });
     }
