@@ -134,7 +134,8 @@ public class NexoFactory extends BaseItemFactory {
                 continue;
             var contentCustomItem = NexoItems.builderFromItem(contentItem);
             if (customItem != null && contentCustomItem != null) {
-                return NexoItems.isSameId(contentItem, item);
+                if (NexoItems.isSameId(contentItem, item))
+                    return true;
             } else if (customItem == null && contentCustomItem == null) {
                 if (getFilterName(item).equals(getFilterName(contentItem)))
                     return true;
