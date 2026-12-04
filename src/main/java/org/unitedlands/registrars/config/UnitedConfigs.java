@@ -14,14 +14,32 @@ import java.io.File;
 import java.io.IOException;
 import java.lang.reflect.*;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @SuppressWarnings({ "unchecked", "ResultOfMethodCallIgnored" })
 public class UnitedConfigs {
 
-    private record ConfigEntry(JavaPlugin plugin, YamlConfiguration config, UnitedConfigHandler proxy) {}
+    private record ConfigEntry(JavaPlugin plugin, YamlConfiguration config, Map<String, Object> cache,
+            UnitedConfigHandler proxy) {}
 
     private static final Map<Class<?>, ConfigEntry> entries = new HashMap<>();
+
+    private static final Object NULL = new Object();
+
+    private static final ClassValue<Boolean> CACHEABLE = new ClassValue<>() {
+        @Override
+        protected Boolean computeValue(Class<?> type) {
+            if (type == Location.class)
+                return false;
+            if (type.isRecord())
+                for (var component : type.getRecordComponents())
+                    if (!get(component.getType()))
+                        return false;
+            return true;
+        }
+    };
 
     private UnitedConfigs() {}
 
@@ -44,7 +62,9 @@ public class UnitedConfigs {
         var ann = clazz.getAnnotation(UnitedConfig.class);
 
         var config = loadFile(plugin, ann.file());
-        entries.put(clazz, new ConfigEntry(plugin, config, (UnitedConfigHandler) buildProxy(clazz, config, "")));
+        Map<String, Object> cache = new ConcurrentHashMap<>();
+        entries.put(clazz, new ConfigEntry(plugin, config, cache,
+                (UnitedConfigHandler) buildProxy(clazz, config, cache, "")));
     }
 
     static void unregisterAll(JavaPlugin plugin) {
@@ -63,15 +83,29 @@ public class UnitedConfigs {
         } catch (Exception e) {
             United.logger().error("Failed to reload " + clazz.getSimpleName() + ": " + e.getMessage());
         }
+        entry.cache().clear();
     }
 
-    private static Object build(Class<?> clazz, YamlConfiguration config, String prefix) {
+    private static Object cached(Map<String, Object> cache, String key, Class<?> type, Supplier<Object> loader) {
+        if (!CACHEABLE.get(type))
+            return loader.get();
+
+        var value = cache.get(key);
+        if (value == null) {
+            var loaded = loader.get();
+            var existing = cache.putIfAbsent(key, loaded == null ? NULL : loaded);
+            value = existing != null ? existing : (loaded == null ? NULL : loaded);
+        }
+        return value == NULL ? null : value;
+    }
+
+    private static Object build(Class<?> clazz, YamlConfiguration config, Map<String, Object> cache, String prefix) {
         return clazz.isRecord()
-                ? buildRecord(clazz, config, prefix)
-                : buildProxy(clazz, config, prefix);
+                ? buildRecord(clazz, config, cache, prefix)
+                : buildProxy(clazz, config, cache, prefix);
     }
 
-    private static Object buildRecord(Class<?> clazz, YamlConfiguration config, String prefix) {
+    private static Object buildRecord(Class<?> clazz, YamlConfiguration config, Map<String, Object> cache, String prefix) {
         var components = clazz.getRecordComponents();
         var paramTypes = new Class<?>[components.length];
         var args       = new Object[components.length];
@@ -89,8 +123,8 @@ public class UnitedConfigs {
             } else if (section != null) {
                 var key = fullKey(prefix, section.key());
                 args[i] = component.getType() == UnitedDynamicSection.class
-                        ? dynamicSection((Class<?>) ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0], config, key)
-                        : build(component.getType(), config, key);
+                        ? dynamicSection((Class<?>) ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0], config, cache, key)
+                        : build(component.getType(), config, cache, key);
             }
 
             if (args[i] == null && component.getType().isPrimitive())
@@ -106,15 +140,15 @@ public class UnitedConfigs {
         }
     }
 
-    private static Object buildProxy(Class<?> clazz, YamlConfiguration config, String prefix) {
+    private static Object buildProxy(Class<?> clazz, YamlConfiguration config, Map<String, Object> cache, String prefix) {
         return Proxy.newProxyInstance(
                 clazz.getClassLoader(),
                 new Class<?>[]{ clazz },
-                (proxy, method, args) -> handle(clazz, config, prefix, proxy, method, args)
+                (proxy, method, args) -> handle(clazz, config, cache, prefix, proxy, method, args)
         );
     }
 
-    private static Object handle(Class<?> clazz, YamlConfiguration config, String prefix, Object proxy, Method method, Object[] args) throws Throwable {
+    private static Object handle(Class<?> clazz, YamlConfiguration config, Map<String, Object> cache, String prefix, Object proxy, Method method, Object[] args) throws Throwable {
         if (method.getDeclaringClass() == Object.class)
             return switch (method.getName()) {
                 case "toString" -> clazz.getSimpleName() + "[" + prefix + "]";
@@ -141,7 +175,8 @@ public class UnitedConfigs {
                 return null;
             }
 
-            return resolveValue(config, key, setting.def(), method.getReturnType(), method.getGenericReturnType());
+            return cached(cache, "setting:" + key + "#" + method.getGenericReturnType().getTypeName(), method.getReturnType(),
+                    () -> resolveValue(config, key, setting.def(), method.getReturnType(), method.getGenericReturnType()));
         }
 
         var section = method.getAnnotation(UnitedSection.class);
@@ -149,10 +184,12 @@ public class UnitedConfigs {
             var key = fullKey(prefix, section.key());
             if (method.getReturnType() == UnitedDynamicSection.class) {
                 var typeArg = (Class<?>) ((ParameterizedType) method.getGenericReturnType()).getActualTypeArguments()[0];
-                return dynamicSection(typeArg, config, key);
+                return cached(cache, "dynamic:" + key + "#" + typeArg.getName(), UnitedDynamicSection.class,
+                        () -> dynamicSection(typeArg, config, cache, key));
             }
 
-            return build(method.getReturnType(), config, key);
+            return cached(cache, "section:" + key + "#" + method.getReturnType().getName(), method.getReturnType(),
+                    () -> build(method.getReturnType(), config, cache, key));
         }
 
         return null;
@@ -219,6 +256,11 @@ public class UnitedConfigs {
     }
 
     private static List<?> resolveList(YamlConfiguration config, String key, Type generic) {
+        var list = readList(config, key, generic);
+        return list == null ? null : Collections.unmodifiableList(list);
+    }
+
+    private static List<?> readList(YamlConfiguration config, String key, Type generic) {
         if (!(generic instanceof ParameterizedType pt))
             return config.getList(key, List.of());
 
@@ -254,10 +296,12 @@ public class UnitedConfigs {
                 .toList();
     }
 
-    private static <V> UnitedDynamicSection<V> dynamicSection(Class<V> valueType, YamlConfiguration config, String prefix) {
+    private static <V> UnitedDynamicSection<V> dynamicSection(Class<V> valueType, YamlConfiguration config, Map<String, Object> cache, String prefix) {
         return new UnitedDynamicSection<>() {
             @Override public V get(String key) {
-                return (V) build(valueType, config, prefix + "." + key);
+                var fullKey = prefix + "." + key;
+                return (V) cached(cache, "entry:" + fullKey + "#" + valueType.getName(), valueType,
+                        () -> build(valueType, config, cache, fullKey));
             }
 
             @Override public void set(String key, V value) {
@@ -388,6 +432,7 @@ public class UnitedConfigs {
             var fileName = entry.getKey().getAnnotation(UnitedConfig.class).file();
             var file     = new File(entry.getValue().plugin().getDataFolder(), fileName.isEmpty() ? "config.yml" : fileName);
 
+            entry.getValue().cache().clear();
             try {
                 config.save(file);
             } catch (IOException e) {

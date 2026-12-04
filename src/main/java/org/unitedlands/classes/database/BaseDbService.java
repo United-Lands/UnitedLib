@@ -30,8 +30,7 @@ public abstract class BaseDbService<T extends Identifiable> {
 
     private static final int BATCH_SIZE = 500;
 
-    private static final ExecutorService WRITE_EXECUTOR = Executors
-            .newSingleThreadExecutor(threadFactory("unitedlands-db-write"));
+    private static final Map<ConnectionSource, ExecutorService> WRITE_EXECUTORS = new ConcurrentHashMap<>();
     private static final ExecutorService READ_EXECUTOR = Executors.newFixedThreadPool(4,
             threadFactory("unitedlands-db-read"));
 
@@ -104,17 +103,34 @@ public abstract class BaseDbService<T extends Identifiable> {
      */
     public static void shutdownExecutors(long timeoutSeconds) {
         READ_EXECUTOR.shutdownNow();
-        WRITE_EXECUTOR.shutdown();
+        for (var connectionSource : List.copyOf(WRITE_EXECUTORS.keySet()))
+            shutdownWriter(connectionSource, timeoutSeconds);
+    }
+
+    public static boolean shutdownWriter(ConnectionSource connectionSource, long timeoutSeconds) {
+        var executor = WRITE_EXECUTORS.remove(connectionSource);
+        PENDING_WRITES.remove(connectionSource);
+        if (executor == null)
+            return true;
+
+        executor.shutdown();
         try {
-            if (!WRITE_EXECUTOR.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
-                var dropped = WRITE_EXECUTOR.shutdownNow();
-                United.logger().error("[DB] Timed out waiting for pending writes, " + dropped.size()
-                        + " write(s) were not saved.", "UnitedLib");
-            }
+            if (executor.awaitTermination(timeoutSeconds, TimeUnit.SECONDS))
+                return true;
+            var dropped = executor.shutdownNow();
+            United.logger().error("[DB] Timed out waiting for pending writes, " + dropped.size()
+                    + " write(s) were not saved.", "UnitedLib");
+            return false;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            WRITE_EXECUTOR.shutdownNow();
+            executor.shutdownNow();
+            return false;
         }
+    }
+
+    private ExecutorService writeExecutor() {
+        return WRITE_EXECUTORS.computeIfAbsent(dao.getConnectionSource(),
+                k -> Executors.newSingleThreadExecutor(threadFactory("unitedlands-db-write-" + logTag)));
     }
 
     private static <R> CompletableFuture<R> submit(ExecutorService executor, Supplier<R> work) {
@@ -154,7 +170,7 @@ public abstract class BaseDbService<T extends Identifiable> {
      */
     private <R> CompletableFuture<R> submitWrite(Supplier<R> work) {
         var writes = PENDING_WRITES.computeIfAbsent(dao.getConnectionSource(), k -> ConcurrentHashMap.newKeySet());
-        var future = submit(WRITE_EXECUTOR, work);
+        var future = submit(writeExecutor(), work);
         writes.add(future);
         future.whenComplete((result, ex) -> writes.remove(future));
         return future;
