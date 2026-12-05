@@ -110,7 +110,7 @@ class UnitedCommandRouting extends Command {
 
             var typing = args[args.length - 1].toLowerCase();
             return custom.stream()
-                    .filter(sug -> sug.toLowerCase().startsWith(typing))
+                    .filter(sug -> matchesSuggestion(sug, typing))
                     .toList();
         }
 
@@ -123,14 +123,14 @@ class UnitedCommandRouting extends Command {
                 var suggestions = node.catchAllChild.executor.handleTab(sender, new String[]{ args[depth] });
                 if (suggestions != null)
                     suggestions.stream()
-                            .filter(sug -> sug.toLowerCase().startsWith(current))
+                            .filter(sug -> matchesSuggestion(sug, current))
                             .forEach(completions::add);
             }
 
             var custom = node.executor.handleTab(sender, Arrays.copyOfRange(args, depth, args.length));
             if (custom != null)
                 custom.stream()
-                        .filter(sug -> sug.toLowerCase().startsWith(current))
+                        .filter(sug -> matchesSuggestion(sug, current))
                         .forEach(completions::add);
 
             return completions;
@@ -143,7 +143,22 @@ class UnitedCommandRouting extends Command {
         if (node.catchAllChild != null)
             return routeTab(sender, alias, node.catchAllChild, args, depth);
 
-        return node.executor.handleTab(sender, Arrays.copyOfRange(args, depth, args.length));
+        var custom = node.executor.handleTab(sender, Arrays.copyOfRange(args, depth, args.length));
+        if (custom == null)
+            return List.of();
+
+        var typing = args[args.length - 1].toLowerCase();
+        return custom.stream()
+                .filter(sug -> matchesSuggestion(sug, typing))
+                .toList();
+    }
+
+    private static boolean matchesSuggestion(String suggestion, String typing) {
+        var lower = suggestion.toLowerCase();
+        if (lower.startsWith(typing))
+            return true;
+        var colon = lower.indexOf(':');
+        return colon >= 0 && lower.startsWith(typing, colon + 1);
     }
 
     private void applyCooldownIfNeeded(UnitedCommandNode node, CommandSender sender) {
