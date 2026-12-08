@@ -64,4 +64,9 @@ public class VanillaMobFactory extends BaseMobFactory {
         return entity.getType().toString();
     }
 
+    @Override
+    public boolean isCustomMob(Entity entity) {
+        return false;
+    }
+
 }

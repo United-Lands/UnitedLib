@@ -27,4 +27,6 @@ public abstract class BaseMobFactory implements IMobFactory {
     public abstract void setName(UUID id, String name);
     
     public abstract String getMobType(Entity entity);
+
+    public abstract boolean isCustomMob(Entity entity);
 }

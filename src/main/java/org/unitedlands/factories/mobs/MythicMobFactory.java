@@ -88,4 +88,9 @@ public class MythicMobFactory extends BaseMobFactory {
         }
     }
 
+    @Override
+    public boolean isCustomMob(Entity entity) {
+        return MythicBukkit.inst().getMobManager().getActiveMob(entity.getUniqueId()).isPresent();
+    }
+
 }

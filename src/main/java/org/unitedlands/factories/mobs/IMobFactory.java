@@ -16,4 +16,6 @@ public interface IMobFactory {
     void setName(UUID id, String name);
 
     String getMobType(Entity entity);
+
+    boolean isCustomMob(Entity entity);
 }
