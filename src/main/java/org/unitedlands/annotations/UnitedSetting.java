@@ -11,5 +11,6 @@ public @interface UnitedSetting {
 
     String key();
     String def() default "";
+    boolean optional() default false;
 
 }

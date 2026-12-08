@@ -40,3 +40,6 @@ minimessage-placeholders:
   tag9:
     tag: broadcast
     color: "#00FFFF"
+  tag10:
+    tag: highlight
+    color: "#FFAA00"

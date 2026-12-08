@@ -118,12 +118,12 @@ public class UnitedConfigs {
             var section = component.getAnnotation(UnitedSection.class);
 
             if (setting != null) {
-                args[i] = resolveValue(config, fullKey(prefix, setting.key()), setting.def(),
+                args[i] = resolveValue(config, fullKey(prefix, setting.key()), setting.def(), setting.optional(),
                         component.getType(), component.getGenericType());
             } else if (section != null) {
                 var key = fullKey(prefix, section.key());
                 args[i] = component.getType() == UnitedDynamicSection.class
-                        ? dynamicSection((Class<?>) ((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0], config, cache, key)
+                        ? dynamicSection(((ParameterizedType) component.getGenericType()).getActualTypeArguments()[0], config, cache, key)
                         : build(component.getType(), config, cache, key);
             }
 
@@ -176,15 +176,15 @@ public class UnitedConfigs {
             }
 
             return cached(cache, "setting:" + key + "#" + method.getGenericReturnType().getTypeName(), method.getReturnType(),
-                    () -> resolveValue(config, key, setting.def(), method.getReturnType(), method.getGenericReturnType()));
+                    () -> resolveValue(config, key, setting.def(), setting.optional(), method.getReturnType(), method.getGenericReturnType()));
         }
 
         var section = method.getAnnotation(UnitedSection.class);
         if (section != null) {
             var key = fullKey(prefix, section.key());
             if (method.getReturnType() == UnitedDynamicSection.class) {
-                var typeArg = (Class<?>) ((ParameterizedType) method.getGenericReturnType()).getActualTypeArguments()[0];
-                return cached(cache, "dynamic:" + key + "#" + typeArg.getName(), UnitedDynamicSection.class,
+                var typeArg = ((ParameterizedType) method.getGenericReturnType()).getActualTypeArguments()[0];
+                return cached(cache, "dynamic:" + key + "#" + typeArg.getTypeName(), UnitedDynamicSection.class,
                         () -> dynamicSection(typeArg, config, cache, key));
             }
 
@@ -195,8 +195,13 @@ public class UnitedConfigs {
         return null;
     }
 
-    private static Object resolveValue(YamlConfiguration config, String key, String def, Class<?> type, Type generic) {
-        if (!config.contains(key))
+    private static final Set<Class<?>> OPTIONAL_TYPES = Set.of(Integer.class, Long.class, Double.class, Float.class, Boolean.class);
+
+    private static Object resolveValue(YamlConfiguration config, String key, String def, boolean optional, Class<?> type, Type generic) {
+        if (!config.contains(key) && def.isEmpty() && OPTIONAL_TYPES.contains(type))
+            return null;
+
+        if (!config.contains(key) && !optional)
             United.logger().warning("Missing config key '" + key + "', using default '" + def + "'");
 
         if (type.isEnum())
@@ -296,12 +301,13 @@ public class UnitedConfigs {
                 .toList();
     }
 
-    private static <V> UnitedDynamicSection<V> dynamicSection(Class<V> valueType, YamlConfiguration config, Map<String, Object> cache, String prefix) {
+    private static <V> UnitedDynamicSection<V> dynamicSection(Type valueType, YamlConfiguration config, Map<String, Object> cache, String prefix) {
+        var rawType = rawClass(valueType);
         return new UnitedDynamicSection<>() {
             @Override public V get(String key) {
                 var fullKey = prefix + "." + key;
-                return (V) cached(cache, "entry:" + fullKey + "#" + valueType.getName(), valueType,
-                        () -> build(valueType, config, cache, fullKey));
+                return (V) cached(cache, "entry:" + fullKey + "#" + valueType.getTypeName(), rawType,
+                        () -> resolveEntry(valueType, rawType, config, cache, fullKey));
             }
 
             @Override public void set(String key, V value) {
@@ -310,7 +316,13 @@ public class UnitedConfigs {
                     return;
                 }
 
-                writeObject(config, prefix + "." + key, value);
+                if (value instanceof UnitedDynamicSection<?>)
+                    throw new IllegalArgumentException("Nested dynamic sections cannot be written as a whole, set their entries instead");
+
+                if (isStructured(rawType))
+                    writeObject(config, prefix + "." + key, value);
+                else
+                    writeValue(config, prefix + "." + key, value);
                 save(config);
             }
 
@@ -336,6 +348,28 @@ public class UnitedConfigs {
                 return keys().stream().collect(Collectors.toMap(k -> k, this::get));
             }
         };
+    }
+
+    private static Object resolveEntry(Type valueType, Class<?> rawType, YamlConfiguration config, Map<String, Object> cache, String key) {
+        if (rawType == UnitedDynamicSection.class)
+            return dynamicSection(((ParameterizedType) valueType).getActualTypeArguments()[0], config, cache, key);
+
+        if (isStructured(rawType))
+            return build(rawType, config, cache, key);
+
+        return resolveValue(config, key, "", true, rawType, valueType);
+    }
+
+    private static boolean isStructured(Class<?> type) {
+        return type.isRecord() || (type.isInterface() && !Collection.class.isAssignableFrom(type));
+    }
+
+    private static Class<?> rawClass(Type type) {
+        if (type instanceof Class<?> clazz)
+            return clazz;
+        if (type instanceof ParameterizedType parameterized && parameterized.getRawType() instanceof Class<?> clazz)
+            return clazz;
+        throw new IllegalArgumentException("Unsupported dynamic section value type: " + type.getTypeName());
     }
 
     private static YamlConfiguration loadFile(JavaPlugin plugin, String file) {
