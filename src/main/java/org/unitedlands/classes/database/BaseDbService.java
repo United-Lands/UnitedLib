@@ -160,6 +160,17 @@ public abstract class BaseDbService<T extends Identifiable> {
         return submit(READ_EXECUTOR, logged(operation, query, fallback));
     }
 
+    protected <R> CompletableFuture<R> readOrFailAsync(String operation, SqlSupplier<R> query) {
+        return submit(READ_EXECUTOR, () -> {
+            try {
+                return query.get();
+            } catch (Exception e) {
+                United.logger().error("[DB] " + operation + " failed: " + e.getMessage(), logTag);
+                throw new CompletionException(e);
+            }
+        });
+    }
+
     protected <R> CompletableFuture<R> writeAsync(String operation, SqlSupplier<R> write, R fallback) {
         return submitWrite(logged(operation, write, fallback));
     }
@@ -219,15 +230,8 @@ public abstract class BaseDbService<T extends Identifiable> {
     }
 
     public CompletableFuture<List<T>> loadAllAsync() {
-        String operation = "Load of all " + dao.getDataClass().getSimpleName() + " entities";
-        return submit(READ_EXECUTOR, () -> {
-            try {
-                return dao.queryForAll();
-            } catch (Exception e) {
-                United.logger().error("[DB] " + operation + " failed: " + e.getMessage(), logTag);
-                throw new CompletionException(e);
-            }
-        });
+        return readOrFailAsync("Load of all " + dao.getDataClass().getSimpleName() + " entities",
+                () -> dao.queryForAll());
     }
 
     public CompletableFuture<Boolean> createAsync(T entity) {
