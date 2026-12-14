@@ -1,5 +1,6 @@
 package org.unitedlands.classes.database;
 
+import org.bukkit.Bukkit;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.unitedlands.utils.United;
 
@@ -9,6 +10,9 @@ import com.j256.ormlite.misc.TransactionManager;
 import com.j256.ormlite.support.ConnectionSource;
 
 import java.sql.SQLException;
+import java.sql.SQLIntegrityConstraintViolationException;
+import java.sql.SQLRecoverableException;
+import java.sql.SQLTransientException;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -42,7 +46,30 @@ public abstract class BaseDbService<T extends Identifiable> {
         R get() throws SQLException;
     }
 
+    private static final long RETRY_INITIAL_DELAY_MS = 1000;
+    private static final long RETRY_MAX_DELAY_MS = 30000;
+    private static final long RETRY_TOTAL_BUDGET_MS = 120000;
+
+    private static final int MYSQL_LOCK_WAIT_TIMEOUT = 1205;
+    private static final int MYSQL_DEADLOCK = 1213;
+    private static final int MYSQL_DUPLICATE_ENTRY = 1062;
+
+    private static final int MAX_TRACKED_DELETIONS = 10000;
+
+    @FunctionalInterface
+    protected interface RetryableSqlWork<R> {
+        R run(boolean isRetry) throws SQLException;
+    }
+
     private final String logTag;
+
+    private final Set<UUID> deletedIds = Collections.newSetFromMap(Collections.synchronizedMap(
+            new LinkedHashMap<UUID, Boolean>() {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<UUID, Boolean> eldest) {
+                    return size() > MAX_TRACKED_DELETIONS;
+                }
+            }));
 
     public BaseDbService(Dao<T, UUID> dao) {
         this.dao = dao;
@@ -175,6 +202,108 @@ public abstract class BaseDbService<T extends Identifiable> {
         return submitWrite(logged(operation, write, fallback));
     }
 
+    protected <R> R withRetry(String operation, RetryableSqlWork<R> work) throws SQLException {
+        long start = System.currentTimeMillis();
+        long delay = RETRY_INITIAL_DELAY_MS;
+        int attempt = 1;
+        while (true) {
+            try {
+                R result = work.run(attempt > 1);
+                if (attempt > 1)
+                    United.logger().info("[DB] " + operation + " succeeded on attempt " + attempt + ".", logTag);
+                return result;
+            } catch (SQLException e) {
+                if (!isTransient(e) || (Bukkit.getServer() != null && Bukkit.isPrimaryThread()))
+                    throw e;
+
+                long elapsed = System.currentTimeMillis() - start;
+                if (elapsed + delay > RETRY_TOTAL_BUDGET_MS) {
+                    United.logger().error("[DB] " + operation + " gave up after " + attempt + " attempts over "
+                            + (elapsed / 1000) + "s.", logTag);
+                    throw e;
+                }
+
+                United.logger().warning("[DB] " + operation + " failed on attempt " + attempt + ": " + e.getMessage()
+                        + " Retrying in " + (delay / 1000) + "s.", logTag);
+                try {
+                    Thread.sleep(delay);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw e;
+                }
+                delay = Math.min(delay * 2, RETRY_MAX_DELAY_MS);
+                attempt++;
+            }
+        }
+    }
+
+    protected static boolean isTransient(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
+            if (cause instanceof SQLTransientException || cause instanceof SQLRecoverableException)
+                return true;
+            if (cause instanceof SQLException sql) {
+                var state = sql.getSQLState();
+                if (state != null && (state.startsWith("08") || state.equals("40001")))
+                    return true;
+                if (sql.getErrorCode() == MYSQL_LOCK_WAIT_TIMEOUT || sql.getErrorCode() == MYSQL_DEADLOCK)
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    protected static boolean isDuplicateKey(Throwable error) {
+        for (Throwable cause = error; cause != null; cause = cause.getCause() == cause ? null : cause.getCause()) {
+            if (cause instanceof SQLException sql && sql.getErrorCode() == MYSQL_DUPLICATE_ENTRY)
+                return true;
+            if (cause instanceof SQLIntegrityConstraintViolationException sql && sql.getMessage() != null
+                    && sql.getMessage().startsWith("Duplicate entry"))
+                return true;
+        }
+        return false;
+    }
+
+    private int createOnce(T entity, boolean isRetry) throws SQLException {
+        deletedIds.remove(entity.getUuid());
+        try {
+            return dao.create(entity);
+        } catch (SQLException e) {
+            if (isRetry && isDuplicateKey(e) && dao.idExists(entity.getUuid()))
+                return 1;
+            throw e;
+        }
+    }
+
+    private int createBatch(List<T> batch, boolean isRetry) throws SQLException {
+        for (T entity : batch)
+            deletedIds.remove(entity.getUuid());
+        if (!isRetry)
+            return dao.create(batch);
+
+        int count = 0;
+        List<T> missing = new ArrayList<>();
+        for (T entity : batch) {
+            if (dao.idExists(entity.getUuid()))
+                count++;
+            else
+                missing.add(entity);
+        }
+        if (!missing.isEmpty())
+            count += dao.create(missing);
+        return count;
+    }
+
+    private int updateOrRestore(T entity) throws SQLException {
+        int updated = dao.update(entity);
+        if (updated > 0)
+            return updated;
+        if (deletedIds.contains(entity.getUuid()) || dao.idExists(entity.getUuid()))
+            return 0;
+
+        United.logger().warning("[DB] " + describe(entity) + " was missing from the database, re-creating it.", logTag);
+        return dao.create(entity);
+    }
+
     /**
      * Queues a write on the shared write executor and tracks it per connection
      * source, so the owning plugin can drain its writes on shutdown.
@@ -236,7 +365,8 @@ public abstract class BaseDbService<T extends Identifiable> {
 
     public CompletableFuture<Boolean> createAsync(T entity) {
         var copy = snapshot(entity);
-        return writeAsync("Create of " + describe(entity), () -> dao.create(copy) > 0, false);
+        var operation = "Create of " + describe(entity);
+        return writeAsync(operation, () -> withRetry(operation, isRetry -> createOnce(copy, isRetry)) > 0, false);
     }
 
     public CompletableFuture<Integer> createAllAsync(Collection<T> entities) {
@@ -264,8 +394,9 @@ public abstract class BaseDbService<T extends Identifiable> {
                 List<T> batch = list.subList(i, Math.min(i + BATCH_SIZE, total));
                 long batchStart = System.currentTimeMillis();
                 try {
-                    created += TransactionManager.callInTransaction(
-                            dao.getConnectionSource(), () -> dao.create(batch));
+                    created += withRetry(operation + " (batch " + batchNo + "/" + batches + ")",
+                            isRetry -> TransactionManager.callInTransaction(
+                                    dao.getConnectionSource(), () -> createBatch(batch, isRetry)));
                 } catch (SQLException e) {
                     United.logger().error("[DB] " + operation + " failed at batch " + batchNo + "/" + batches
                             + " (" + created + "/" + total + " already committed): " + e.getMessage(),
@@ -298,7 +429,8 @@ public abstract class BaseDbService<T extends Identifiable> {
 
     public CompletableFuture<Boolean> updateAsync(T entity) {
         var copy = snapshot(entity);
-        return writeAsync("Update of " + describe(entity), () -> dao.update(copy) > 0, false);
+        var operation = "Update of " + describe(entity);
+        return writeAsync(operation, () -> withRetry(operation, isRetry -> updateOrRestore(copy)) > 0, false);
     }
 
     public CompletableFuture<Integer> updateAllAsync(Collection<T> entities) {
@@ -326,14 +458,15 @@ public abstract class BaseDbService<T extends Identifiable> {
                 List<T> batch = list.subList(i, Math.min(i + BATCH_SIZE, total));
                 long batchStart = System.currentTimeMillis();
                 try {
-                    int batchUpdated = TransactionManager.callInTransaction(
-                            dao.getConnectionSource(), () -> {
-                                int count = 0;
-                                for (T entity : batch) {
-                                    count += dao.update(entity);
-                                }
-                                return count;
-                            });
+                    int batchUpdated = withRetry(operation + " (batch " + batchNo + "/" + batches + ")",
+                            isRetry -> TransactionManager.callInTransaction(
+                                    dao.getConnectionSource(), () -> {
+                                        int count = 0;
+                                        for (T entity : batch) {
+                                            count += updateOrRestore(entity);
+                                        }
+                                        return count;
+                                    }));
                     updated += batchUpdated;
 
                     if (batchUpdated < batch.size()) {
@@ -372,7 +505,12 @@ public abstract class BaseDbService<T extends Identifiable> {
 
     public CompletableFuture<Boolean> deleteAsync(T entity) {
         var copy = snapshot(entity);
-        return writeAsync("Delete of " + describe(entity), () -> dao.delete(copy) > 0, false);
+        var operation = "Delete of " + describe(entity);
+        return writeAsync(operation, () -> {
+            int deleted = withRetry(operation, isRetry -> dao.delete(copy));
+            deletedIds.add(copy.getUuid());
+            return deleted > 0;
+        }, false);
     }
 
     public CompletableFuture<Integer> deleteAllAsync(Collection<T> entities) {
@@ -400,8 +538,11 @@ public abstract class BaseDbService<T extends Identifiable> {
                 List<T> batch = list.subList(i, Math.min(i + BATCH_SIZE, total));
                 long batchStart = System.currentTimeMillis();
                 try {
-                    deleted += TransactionManager.callInTransaction(
-                            dao.getConnectionSource(), () -> dao.delete(batch));
+                    deleted += withRetry(operation + " (batch " + batchNo + "/" + batches + ")",
+                            isRetry -> TransactionManager.callInTransaction(
+                                    dao.getConnectionSource(), () -> dao.delete(batch)));
+                    for (T entity : batch)
+                        deletedIds.add(entity.getUuid());
                 } catch (SQLException e) {
                     United.logger().error("[DB] " + operation + " failed at batch " + batchNo + "/" + batches
                             + " (" + deleted + "/" + total + " already deleted): " + e.getMessage(),
