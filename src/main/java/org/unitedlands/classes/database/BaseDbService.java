@@ -218,6 +218,18 @@ public abstract class BaseDbService<T extends Identifiable> {
                 () -> dao.queryForAll(), Collections.emptyList());
     }
 
+    public CompletableFuture<List<T>> loadAllAsync() {
+        String operation = "Load of all " + dao.getDataClass().getSimpleName() + " entities";
+        return submit(READ_EXECUTOR, () -> {
+            try {
+                return dao.queryForAll();
+            } catch (Exception e) {
+                United.logger().error("[DB] " + operation + " failed: " + e.getMessage(), logTag);
+                throw new CompletionException(e);
+            }
+        });
+    }
+
     public CompletableFuture<Boolean> createAsync(T entity) {
         var copy = snapshot(entity);
         return writeAsync("Create of " + describe(entity), () -> dao.create(copy) > 0, false);
