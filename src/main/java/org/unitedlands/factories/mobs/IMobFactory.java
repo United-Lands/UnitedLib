@@ -18,4 +18,6 @@ public interface IMobFactory {
     String getMobType(Entity entity);
 
     boolean isCustomMob(Entity entity);
+
+    boolean isValidMobType(String mobType);
 }

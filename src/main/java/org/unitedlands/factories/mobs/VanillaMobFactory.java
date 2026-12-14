@@ -69,4 +69,9 @@ public class VanillaMobFactory extends BaseMobFactory {
         return false;
     }
 
+    @Override
+    public boolean isValidMobType(String mobType) {
+        return isValidVanillaMobType(mobType);
+    }
+
 }

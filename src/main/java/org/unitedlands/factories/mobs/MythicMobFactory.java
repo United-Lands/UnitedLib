@@ -93,4 +93,13 @@ public class MythicMobFactory extends BaseMobFactory {
         return MythicBukkit.inst().getMobManager().getActiveMob(entity.getUniqueId()).isPresent();
     }
 
+    @Override
+    public boolean isValidMobType(String mobType) {
+        if (mobType == null)
+            return false;
+        if (MythicBukkit.inst().getMobManager().getMythicMob(mobType).isPresent())
+            return true;
+        return isValidVanillaMobType(mobType);
+    }
+
 }
