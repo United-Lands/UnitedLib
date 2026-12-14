@@ -1,6 +1,8 @@
 package org.unitedlands.classes.database;
 
 import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
+import org.unitedlands.UnitedLib;
 import org.bukkit.plugin.java.JavaPlugin;
 import org.unitedlands.utils.United;
 
@@ -48,7 +50,20 @@ public abstract class BaseDbService<T extends Identifiable> {
 
     private static final long RETRY_INITIAL_DELAY_MS = 1000;
     private static final long RETRY_MAX_DELAY_MS = 30000;
-    private static final long RETRY_TOTAL_BUDGET_MS = 120000;
+
+    private static final long OUTAGE_ALERT_AFTER_MS = 60000;
+    private static final long OUTAGE_ALERT_INTERVAL_MS = 300000;
+
+    private static final class Outage {
+        final long start;
+        volatile long lastAlert;
+
+        Outage(long start) {
+            this.start = start;
+        }
+    }
+
+    private static final Map<ConnectionSource, Outage> OUTAGES = new ConcurrentHashMap<>();
 
     private static final int MYSQL_LOCK_WAIT_TIMEOUT = 1205;
     private static final int MYSQL_DEADLOCK = 1213;
@@ -203,7 +218,6 @@ public abstract class BaseDbService<T extends Identifiable> {
     }
 
     protected <R> R withRetry(String operation, RetryableSqlWork<R> work) throws SQLException {
-        long start = System.currentTimeMillis();
         long delay = RETRY_INITIAL_DELAY_MS;
         int attempt = 1;
         while (true) {
@@ -211,29 +225,75 @@ public abstract class BaseDbService<T extends Identifiable> {
                 R result = work.run(attempt > 1);
                 if (attempt > 1)
                     United.logger().info("[DB] " + operation + " succeeded on attempt " + attempt + ".", logTag);
+                endOutage();
                 return result;
             } catch (SQLException e) {
                 if (!isTransient(e) || (Bukkit.getServer() != null && Bukkit.isPrimaryThread()))
                     throw e;
 
-                long elapsed = System.currentTimeMillis() - start;
-                if (elapsed + delay > RETRY_TOTAL_BUDGET_MS) {
-                    United.logger().error("[DB] " + operation + " gave up after " + attempt + " attempts over "
-                            + (elapsed / 1000) + "s.", logTag);
-                    throw e;
-                }
+                var outage = OUTAGES.computeIfAbsent(dao.getConnectionSource(),
+                        k -> new Outage(System.currentTimeMillis()));
 
                 United.logger().warning("[DB] " + operation + " failed on attempt " + attempt + ": " + e.getMessage()
                         + " Retrying in " + (delay / 1000) + "s.", logTag);
+                alertIfDue(outage);
+
                 try {
                     Thread.sleep(delay);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
+                    United.logger().error("[DB] " + operation + " was not saved: retrying stopped during shutdown.",
+                            logTag);
                     throw e;
                 }
                 delay = Math.min(delay * 2, RETRY_MAX_DELAY_MS);
                 attempt++;
             }
+        }
+    }
+
+    private void alertIfDue(Outage outage) {
+        long now = System.currentTimeMillis();
+        if (now - outage.start < OUTAGE_ALERT_AFTER_MS)
+            return;
+        if (outage.lastAlert != 0 && now - outage.lastAlert < OUTAGE_ALERT_INTERVAL_MS)
+            return;
+        outage.lastAlert = now;
+
+        long minutes = (now - outage.start) / 60000;
+        int waiting = pendingWriteCount();
+        United.logger().error("[DB] Database unreachable for " + minutes + " min, " + waiting
+                + " change(s) waiting to be saved. Do not stop the server until the connection is back.", logTag);
+        notifyOps("db-outage", logTag, minutes, waiting);
+    }
+
+    private void endOutage() {
+        var outage = OUTAGES.remove(dao.getConnectionSource());
+        if (outage == null || outage.lastAlert == 0)
+            return;
+
+        long minutes = (System.currentTimeMillis() - outage.start) / 60000;
+        int waiting = pendingWriteCount();
+        United.logger().info("[DB] Database connection restored after " + minutes + " min, saving " + waiting
+                + " waiting change(s).", logTag);
+        notifyOps("db-recovered", logTag, minutes, waiting);
+    }
+
+    private int pendingWriteCount() {
+        var writes = PENDING_WRITES.get(dao.getConnectionSource());
+        return writes != null ? writes.size() : 0;
+    }
+
+    private static void notifyOps(String path, Object... values) {
+        var plugin = UnitedLib.getInstance();
+        if (Bukkit.getServer() == null || plugin == null || !plugin.isEnabled())
+            return;
+        try {
+            Bukkit.getScheduler().runTask(plugin, () -> {
+                var ops = Bukkit.getOnlinePlayers().stream().filter(Player::isOp).toList();
+                United.messenger().send(ops, path, values);
+            });
+        } catch (IllegalStateException ignored) {
         }
     }
 
