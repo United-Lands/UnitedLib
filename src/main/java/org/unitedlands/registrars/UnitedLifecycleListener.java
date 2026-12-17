@@ -9,6 +9,7 @@ import org.unitedlands.registrars.command.UnitedCommandRegistrar;
 import org.unitedlands.registrars.config.UnitedConfigRegistrar;
 import org.unitedlands.registrars.listener.UnitedListenerRegistrar;
 import org.unitedlands.registrars.messages.UnitedMessagesRegistrar;
+import org.unitedlands.utils.UnitedDataWriter;
 
 public class UnitedLifecycleListener implements Listener {
 
@@ -39,6 +40,9 @@ public class UnitedLifecycleListener implements Listener {
         UnitedMessagesRegistrar.unregisterAll(plugin);
         UnitedListenerRegistrar.unregisterAll(plugin);
         UnitedCommandRegistrar.unregisterAll(plugin);
+
+        // Runs after the plugin's onDisable(), so writes queued during its shutdown are saved too.
+        UnitedDataWriter.shutdown(plugin);
     }
 
 }

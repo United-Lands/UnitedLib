@@ -17,6 +17,7 @@ import org.unitedlands.registrars.UnitedLifecycleListener;
 import org.unitedlands.registrars.config.UnitedConfigRegistrar;
 import org.unitedlands.registrars.messages.UnitedMessagesRegistrar;
 import org.unitedlands.utils.United;
+import org.unitedlands.utils.UnitedDataWriter;
 
 public class UnitedLib extends JavaPlugin {
 
@@ -48,6 +49,8 @@ public class UnitedLib extends JavaPlugin {
         // All dependent plugins are disabled before UnitedLib and have drained their
         // own writes by now, so it's safe to stop the shared database executors.
         BaseDbService.shutdownExecutors(30);
+        // Normally already done per plugin by the lifecycle listener; this catches anything left over.
+        UnitedDataWriter.shutdownAll();
 
         UnitedConfigRegistrar.unregisterAll(this);
         UnitedMessagesRegistrar.unregisterAll(this);

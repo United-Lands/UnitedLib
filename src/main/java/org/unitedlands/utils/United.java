@@ -1,5 +1,7 @@
 package org.unitedlands.utils;
 
+import org.unitedlands.UnitedLib;
+
 public final class United {
 
     private static final UnitedMessenger   MESSENGER   = new UnitedMessenger();
@@ -17,5 +19,11 @@ public final class United {
     public static UnitedDiscord     discord()       { return DISCORD;     }
     public static UnitedEconomy     economy()       { return ECONOMY;     }
     public static UnitedMiniMessage miniMessage()   { return MINIMESSAGE; }
+
+    /** The background file writer of the calling plugin. */
+    public static UnitedDataWriter  dataWriter() {
+        var plugin = PluginResolver.resolveCallingPlugin();
+        return UnitedDataWriter.of(plugin != null ? plugin : UnitedLib.getInstance());
+    }
 
 }
